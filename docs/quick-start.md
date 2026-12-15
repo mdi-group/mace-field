@@ -64,33 +64,18 @@ polarization = atoms.calc.results["polarization"]
 Continue with the [ASE calculator guide](guide/ase-calculator.md), or use the
 [tutorial notebooks](examples/index.md) for a worked BaTiO₃ workflow.
 
-## Try the MACEField-MH-0 checkpoint
+## Try a foundation model
 
-This example uses the earlier MACEField checkpoint
-`MACEField-MH-0-omat-dielectric.model`. The current checkpoint,
-`MACEField-MH-1.model`, and the training-data provenance for both models are
-listed in the
-[foundation-model table in the README](https://github.com/mdi-group/mace-field#macefield-pretrained-foundation-models).
-The [1.0.2 release](https://github.com/mdi-group/mace-field/releases/tag/1.0.2)
-includes the multi-head checkpoint
-[`MACEField-MH-0-omat-dielectric.model`](https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model).
-Download it and select the head that matches your data domain:
+This example runs without training data. The calculator downloads and verifies
+the selected [MACEField release](https://github.com/mdi-group/mace-field#macefield-pretrained-foundation-models)
+on first use and reuses the cached checkpoint offline.
 
 ```python
 from ase.build import bulk
-from mace.calculators import MACECalculator
+from mace.calculators import mace_field
 
 atoms = bulk("Si", "diamond", a=5.43)
-atoms.calc = MACECalculator(
-    model_paths=["MACEField-MH-0-omat-dielectric.model"],
-    model_type="MACEField",
-    head="mp-dielectric",
-    electric_field=(0.0, 0.0, 0.01),  # V/Å
-    compute_polarization=True,
-    compute_becs=True,
-    compute_polarizability=True,
-    device="cpu",
-)
+atoms.calc = mace_field(model="mh-1", electric_field=[0.0, 0.0, 0.01])  # V/Å
 
 energy = atoms.get_potential_energy()
 forces = atoms.get_forces()

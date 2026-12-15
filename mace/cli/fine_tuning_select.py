@@ -17,8 +17,8 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from mace.calculators import MACECalculator, mace_mp
-from mace.calculators.foundations_models import mace_mp_names
+from mace.calculators import MACECalculator, mace_field, mace_mp
+from mace.calculators.foundations_models import mace_field_names, mace_mp_names
 
 try:
     import fpsample  # type: ignore
@@ -118,7 +118,10 @@ def build_default_finetuning_select_arg_parser() -> argparse.ArgumentParser:
         default=SubselectType.FPS,
     )
     parser.add_argument(
-        "--model", help="path to model", default="small", required=False
+        "--model",
+        help="Model path or name (e.g. mace-field-mh-1)",
+        default="small",
+        required=False,
     )
     parser.add_argument(
         "--model_type",
@@ -318,11 +321,19 @@ def _load_calc(
 ) -> Union[MACECalculator, None]:
     if subselect == SubselectType.RANDOM:
         return None
+    if model in mace_field_names:
+        return mace_field(
+            model=model,
+            device=device,
+            default_dtype=default_dtype,
+            head=head,
+            electric_field=electric_field,
+        )
     if model in filter(None, mace_mp_names):
         if model_type != "MACE":
             raise ValueError(
                 "Named MACE foundation calculators do not provide MACEField; "
-                "use a MACEField checkpoint path with --model_type MACEField."
+                "use mace-field-mh-1 or a MACEField checkpoint path with --model_type MACEField."
             )
         calc = mace_mp(model, device=device, head=head, default_dtype=default_dtype)
     else:

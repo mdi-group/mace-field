@@ -23,6 +23,9 @@ from torch_ema import ExponentialMovingAverage
 import mace
 from mace import data, tools
 from mace.calculators.foundations_models import (
+    mace_field,
+    mace_field_models,
+    mace_field_names,
     mace_mp,
     mace_mp_names,
     mace_off,
@@ -139,6 +142,9 @@ def run(args) -> None:
     # Filter out None from mace_mp_names to get valid model names
     valid_mace_mp_models = [name for name in mace_mp_names if name is not None]
     args.foundation_model_kwargs = ast.literal_eval(args.foundation_model_kwargs)
+    if args.foundation_model in mace_field_names and args.foundation_head is None:
+        field_name = mace_field_names[args.foundation_model]
+        args.foundation_head = mace_field_models[field_name].head
     args.foundation_model_kwargs["head"] = args.foundation_head
 
     # MDP fine-tuning validation
@@ -173,7 +179,15 @@ def run(args) -> None:
         )
 
     if args.foundation_model is not None:
-        if args.foundation_model in polar_model_names:
+        if args.foundation_model in mace_field_names:
+            logging.info("Using MACEField foundation model %s", args.foundation_model)
+            model_foundation = mace_field(
+                model=args.foundation_model,
+                device=args.device,
+                head=args.foundation_head,
+                return_raw_model=True,
+            )
+        elif args.foundation_model in polar_model_names:
             logging.info(
                 f"Using Polar foundation model {args.foundation_model} as initial checkpoint."
             )

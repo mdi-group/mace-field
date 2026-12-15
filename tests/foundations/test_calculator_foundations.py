@@ -14,7 +14,7 @@ from ase.filters import FrechetCellFilter
 
 import ase.io
 
-from mace.calculators import mace_mp, mace_off
+from mace.calculators import mace_field, mace_mp, mace_off
 from mace.calculators.foundations_models import mace_omol, mace_polar
 from mace.calculators.mace import MACECalculator
 from mace.modules.models import ScaleShiftMACE
@@ -62,6 +62,52 @@ def test_mace_mp(capsys: pytest.CaptureFixture):
 
     _, stderr = capsys.readouterr()
     assert stderr == ""
+
+
+@pytest.mark.network
+@pytest.mark.parametrize("name,head", [("mh-1", "pt_head"), ("mh-0", "mp-dielectric")])
+def test_mace_field_finite_field(name, head):
+    """Exercise the actual release on CPU, including field-only changes."""
+    atoms = Atoms(
+        "BaTiO3",
+        scaled_positions=[
+            (0, 0, 0),
+            (0.5, 0.5, 0.53),
+            (0.5, 0.5, 0),
+            (0.5, 0, 0.5),
+            (0, 0.5, 0.5),
+        ],
+        cell=[4, 4, 4.1],
+        pbc=True,
+    )
+    calc = mace_field(name, device="cpu", default_dtype="float64")
+    assert calc.head == head
+    atoms.calc = calc
+    field = 0.01
+    delta = 1e-5
+    calc.electric_field = [0, 0, field]
+    atoms.get_potential_energy()
+    polarization = calc.results["polarization"][2]
+    becs = calc.results["becs"].reshape(-1, 3, 3)[:, 2, :]
+    susceptibility = calc.results["polarizability"].reshape(3, 3)[:, 2]
+    assert abs(becs[1, 2]) > 1
+    samples = []
+    for z in (field + delta, field - delta):
+        calc.electric_field[2] = z
+        samples.append(
+            (
+                atoms.get_potential_energy(),
+                atoms.get_forces(),
+                calc.results["polarization"],
+            )
+        )
+    d_energy, d_forces, d_polarization = [
+        (plus - minus) / (2 * delta) for plus, minus in zip(*samples)
+    ]
+    eps0 = 8.8541878128e-12 / 1.602176634e-19 / 1e10
+    np.testing.assert_allclose(-d_energy / atoms.get_volume(), polarization, atol=1e-8)
+    np.testing.assert_allclose(d_forces, becs, atol=1e-7)
+    np.testing.assert_allclose(d_polarization / eps0, susceptibility, atol=1e-7)
 
 
 @pytest.mark.network

@@ -43,9 +43,15 @@ that also provides `mace`.
 
 ## MACEField pretrained foundation models
 
-The model checkpoints are distributed as GitHub release assets, separately
-from the PyPI package. The table distinguishes each MACEField checkpoint from
-the upstream MACE pretrained model used to initialize it.
+Load an ASE calculator with `mace_field()` for MH-1 or `mace_field("mh-0")`
+for MH-0. The first call downloads the selected GitHub release, verifies its
+SHA-256 checksum and caches it for offline use.
+
+```python
+from mace.calculators import mace_field
+
+calc = mace_field(model="mh-1", electric_field=[0.0, 0.0, 0.01])  # V/Å
+```
 
 | MACEField checkpoint | Upstream MACE pretrained model and head | Fine-tuning data | MACEField release |
 | --- | --- | --- | --- |

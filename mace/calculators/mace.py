@@ -34,6 +34,8 @@ from mace.tools.compile import (
 from mace.tools.default_keys import DefaultKeys
 from mace.tools.scripts_utils import extract_model
 
+from ._macefield import load_macefield_model
+
 try:
     from mace.cli.convert_e3nn_cueq import run as run_e3nn_to_cueq
 
@@ -145,6 +147,7 @@ class MACECalculator(Calculator):
                 )
         self.external_field = external_field
         self.electric_field = electric_field
+        self._last_electric_field = None
         self.compute_polarization = compute_polarization
         self.compute_becs = compute_becs
         self.compute_polarizability = compute_polarizability
@@ -221,6 +224,7 @@ class MACECalculator(Calculator):
                 f"Give a valid model_type: [MACE, PolarMACE, DipoleMACE, DipolePolarizabilityMACE, EnergyDipoleMACE], {model_type} not supported"
             )
 
+        self.implemented_properties = []
         if model_type in ["MACE", "EnergyDipoleMACE", "PolarMACE", "MACEField"]:
             self.implemented_properties.extend(
                 [
@@ -267,7 +271,11 @@ class MACECalculator(Calculator):
                 raise ValueError("No mace file names supplied")
             self.num_models = len(model_paths)
             self.models = [
-                torch.load(f=model_path, map_location=device)
+                (
+                    load_macefield_model(model_path, device)
+                    if model_type == "MACEField"
+                    else torch.load(f=model_path, map_location=device)
+                )
                 for model_path in model_paths
             ]
         elif models is not None:
@@ -460,6 +468,19 @@ class MACECalculator(Calculator):
         if warmup and self.use_compile:
             logging.info("Warmup requested -- will trigger on first calculate() call")
 
+    def set(self, **kwargs):
+        """Keep ASE's set(electric_field=...) in sync with field assignment."""
+        changes = super().set(**kwargs)
+        if "electric_field" in kwargs:
+            self.electric_field = kwargs["electric_field"]
+        return changes
+
+    def get_property(self, name, atoms=None, allow_calculation=True):
+        # ASE skips check_state when called directly without an Atoms argument.
+        if self.is_macefield and atoms is None:
+            atoms = self.atoms
+        return super().get_property(name, atoms, allow_calculation)
+
     def check_state(self, atoms, tol: float = 1e-15) -> list:
         """
         Check for any system changes since the last calculation.
@@ -476,6 +497,12 @@ class MACECalculator(Calculator):
             if a.keys() != b.keys():
                 return False
             for k in a:
+                if self.is_macefield and k in (
+                    "electric_field",
+                    DefaultKeys.ELECTRIC_FIELD.value,
+                ):
+                    # Compared by effective value below, including overrides.
+                    continue
                 va, vb = a[k], b[k]
                 if isinstance(va, np.ndarray) or isinstance(vb, np.ndarray):
                     continue
@@ -484,11 +511,19 @@ class MACECalculator(Calculator):
             return True
 
         state = super().check_state(atoms, tol=tol)
+        if (
+            not state
+            and self.is_macefield
+            and not np.array_equal(
+                self._last_electric_field, self._resolve_electric_field(atoms)
+            )
+        ):
+            state.append("electric_field")
         if (not state) and (not _infos_equal(self.atoms.info, atoms.info)):
             state.append("info")
         return state
 
-    def _resolve_electric_field(self, atoms) -> torch.Tensor:
+    def _resolve_electric_field(self, atoms) -> np.ndarray:
         """Resolve the field used by a MACE-Field model for this calculation."""
         if self.electric_field is not None:
             field = self.electric_field
@@ -498,9 +533,12 @@ class MACECalculator(Calculator):
                 field = atoms.info.get(DefaultKeys.ELECTRIC_FIELD.value)
             if field is None:
                 field = (0.0, 0.0, 0.0)
-        return torch.as_tensor(
-            field, dtype=torch.get_default_dtype(), device=self.device
-        ).reshape(-1, 3)
+        if isinstance(field, torch.Tensor):
+            field = field.detach().cpu().numpy()
+        field = np.asarray(field, dtype=np.float64).reshape(-1)
+        if field.size != 3 or not np.isfinite(field).all():
+            raise ValueError("electric_field must be a finite 3-vector [Ex, Ey, Ez]")
+        return field
 
     @staticmethod
     def _slice_real_outputs(
@@ -687,6 +725,14 @@ class MACECalculator(Calculator):
                 )
             )
 
+        # Use the same field and model precision for energies, descriptors and
+        # Hessians. Padding graphs retain their own zero field.
+        if self.is_macefield:
+            real_graph["electric_field"] = (
+                real_graph["positions"]
+                .new_tensor(self._resolve_electric_field(atoms))
+                .reshape(1, 3)
+            )
         batch = torch_geometric.Batch.from_data_list(data_list).to(self.device)
         return batch
 
@@ -752,12 +798,6 @@ class MACECalculator(Calculator):
                     dtype=batch_dict["positions"].dtype,
                 )
 
-            if self.is_macefield:
-                batch_dict["electric_field"] = self._resolve_electric_field(atoms).to(
-                    device=batch_dict["positions"].device,
-                    dtype=batch_dict["positions"].dtype,
-                )
-
             model_kwargs: Dict[str, Any] = {
                 "compute_stress": compute_stress,
                 "training": self.use_compile and not oeq_compile,
@@ -811,7 +851,12 @@ class MACECalculator(Calculator):
                 if out.get(key) is not None:
                     val[i] = out[key].detach()
 
-        # covert from ret_tensors to calculator results dict
+        # Atoms.copy() shares mutable info values. Snapshot the effective
+        # field independently so in-place edits also invalidate ASE results.
+        if self.is_macefield:
+            self._last_electric_field = self._resolve_electric_field(atoms).copy()
+
+        # Convert from ret_tensors to calculator results dict
         self.results = {}
         scalar_tensors = set(["energy"])
         results_store_ensemble = set(["energy", "forces", "stress", "dipole"])
@@ -1069,12 +1114,6 @@ class MACECalculator(Calculator):
             for model in self.models:
                 batch_dict = batch.to_dict()
                 if self.is_macefield or is_macefield_model(model):
-                    batch_dict["electric_field"] = self._resolve_electric_field(
-                        atoms
-                    ).to(
-                        device=batch_dict["positions"].device,
-                        dtype=batch_dict["positions"].dtype,
-                    )
                     output = model(
                         batch_dict,
                         compute_force=False,

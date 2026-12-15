@@ -278,7 +278,8 @@ def test_macefield_trains_and_validates_force_hessian(tmp_path):
         assert np.isfinite(metrics["rmse_hessian_hvp_estimate"])
 
 
-def test_macefield_calculator_hessian_matches_force_finite_difference():
+@pytest.mark.parametrize("field", [None, [0.1, -0.02, 0.03]])
+def test_macefield_calculator_hessian_matches_force_finite_difference(field):
     """Calculator Hessians use the negative force-Jacobian convention."""
     with default_dtype(torch.float64):
         model = _small_macefield()
@@ -287,6 +288,7 @@ def test_macefield_calculator_hessian_matches_force_finite_difference():
             model_type="MACEField",
             device="cpu",
             default_dtype="float64",
+            electric_field=field,
         )
         delta = 1e-4
         base = _h2_with_hessian()

@@ -1,11 +1,18 @@
 """Regression coverage for fine-tuning the current MACE-Field model."""
 
+import hashlib
 import json
+from pathlib import Path
+
 import numpy as np
+import pytest
 import torch
 from e3nn import o3
 
 from mace import data
+from mace.calculators import foundations_models as fm
+from mace.calculators import mace_field
+from mace.cli.fine_tuning_select import SubselectType, _load_calc
 from mace.modules import MACEField as PublicMACEField
 from mace.modules import utils as module_utils
 from mace.modules import ScaleShiftMACE, interaction_classes
@@ -107,6 +114,74 @@ def _foundation_config(heads, atomic_energies):
         atomic_inter_shift=np.zeros(len(heads)),
         heads=heads,
     )
+
+
+def test_mace_field_loader(tmp_path, monkeypatch):
+    """Exercise the complete loader with a small offline multi-head model."""
+    heads = ["pt_head", "mp-dielectric"]
+    with default_dtype(torch.float32):
+        model = MACEField(**_foundation_config(heads, np.zeros((2, 2))))
+    path = tmp_path / "local.model"
+    torch.save(model, path)
+    payload = path.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    downloads = []
+
+    def download(url, filename):
+        downloads.append(url)
+        Path(filename).write_bytes(payload)
+
+    monkeypatch.setattr(fm, "get_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(fm, "_urlretrieve_with_timeout", download)
+    for key, release in fm.mace_field_models.items():
+        monkeypatch.setitem(fm.mace_field_models, key, release._replace(sha256=digest))
+
+    calc = mace_field(device="cpu", default_dtype="float64", compute_becs=False)
+    assert calc.head == "pt_head" and calc.model_type == "MACEField"
+    assert calc.default_dtype == "float64" and not calc.compute_becs
+    raw = mace_field(model="mh-1", device="cpu", return_raw_model=True)
+    assert raw.heads == heads and isinstance(raw, MACEField)
+    torch.save(raw, tmp_path / "roundtrip.model")
+    assert mace_field("mh-1", device="cpu", head="mp-dielectric").head == heads[1]
+    assert mace_field(path, device="cpu", head="pt_head").head == heads[0]
+    with pytest.raises(ValueError, match="Available heads"):
+        mace_field(device="cpu", head="typo")
+    with pytest.raises(ValueError, match="Unknown MACEField model"):
+        mace_field("unknown")
+    assert downloads == [fm.mace_field_models["mh-1"].url]
+
+    selector = _load_calc(
+        "mace-field-mh-0",
+        "cpu",
+        "float32",
+        None,
+        SubselectType.FPS,
+        model_type="MACEField",
+        electric_field=[0, 0, 0.01],
+    )
+    assert selector.head == "mp-dielectric" and selector.electric_field[2] == 0.01
+    assert downloads[-1] == fm.mace_field_models["mh-0"].url
+    assert "mh-0" in fm.mace_mp_names and "mh-0" not in fm.mace_field_names
+
+
+def test_mace_field_rejects_corrupt_download_and_repairs_cache(tmp_path, monkeypatch):
+    release = fm.mace_field_models["mh-1"]
+    digest = hashlib.sha256(b"good").hexdigest()
+    monkeypatch.setitem(fm.mace_field_models, "mh-1", release._replace(sha256=digest))
+    monkeypatch.setattr(fm, "get_cache_dir", lambda: tmp_path)
+    responses = iter([b"partial", b"good", b"good"])
+    monkeypatch.setattr(
+        fm,
+        "_urlretrieve_with_timeout",
+        lambda url, filename: Path(filename).write_bytes(next(responses)),
+    )
+    with pytest.raises(RuntimeError, match="SHA-256"):
+        mace_field(device="cpu")
+    assert not list(tmp_path.iterdir())
+    path = fm.download_mace_field_checkpoint()
+    assert path.read_bytes() == b"good"
+    path.write_bytes(b"corrupted")
+    assert fm.download_mace_field_checkpoint().read_bytes() == b"good"
 
 
 def test_macefield_finetunes_new_multhead_foundation():

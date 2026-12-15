@@ -1,5 +1,6 @@
 from .foundations_models import (
     mace_anicc,
+    mace_field,
     mace_mdp,
     mace_mp,
     mace_off,
@@ -13,6 +14,7 @@ __all__ = [
     "MACECalculator",
     "MagneticMACECalculator",
     "LAMMPS_MACE",
+    "mace_field",
     "mace_mp",
     "mace_mdp",
     "mace_off",

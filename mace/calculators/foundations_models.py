@@ -1,16 +1,20 @@
+import hashlib
 import os
+import tempfile
 import urllib.parse
 import urllib.request
 import warnings
 from pathlib import Path
-from typing import Any, Literal, Optional, Union, overload
+from typing import Any, Literal, NamedTuple, Optional, Union, overload
 
 import torch
 from ase import units
 from ase.calculators.mixing import SumCalculator
 
+from mace.modules.extensions import is_macefield_model
 from mace.tools.utils import get_cache_dir
 
+from ._macefield import load_macefield_model
 from .mace import MACECalculator
 
 _DOWNLOAD_TIMEOUT = 120  # seconds – socket-level read timeout for model downloads
@@ -141,6 +145,127 @@ polar_model_names = list(polar_model_paths.keys())
 mace_mdp_default_url = (
     "https://raw.githubusercontent.com/Nilsgoe/MACE-MDP/main/models/MACE-MDP.model"
 )
+
+
+class _FieldCheckpoint(NamedTuple):
+    url: str
+    sha256: str
+    head: str
+
+
+mace_field_models = {
+    "mh-0": _FieldCheckpoint(
+        "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
+        "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+        "mp-dielectric",
+    ),
+    "mh-1": _FieldCheckpoint(
+        "https://github.com/mdi-group/mace-field/releases/download/1.1.0/MACEField-MH-1.model",
+        "3e654f1cd043df8df68002f7d7eec626b3e9dce7763dedbbf3710188bff048d0",
+        "pt_head",
+    ),
+}
+# Bare mh-0/mh-1 already refer to upstream MACE in the training CLI.
+mace_field_names = {f"mace-field-{name}": name for name in mace_field_models}
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def download_mace_field_checkpoint(model: str = "mh-1") -> Path:
+    """Return a verified MACEField release, downloading only on a cache miss."""
+    name = mace_field_names.get(model, model)
+    if name not in mace_field_models:
+        raise ValueError(
+            f"Unknown MACEField model {model!r}. Choose from {list(mace_field_models)}."
+        )
+    release = mace_field_models[name]
+    path = Path(get_cache_dir()) / Path(release.url).name
+    if path.is_file() and _sha256(path) == release.sha256:
+        return path
+
+    # Concurrent workers must never share a partial file or unpickle it.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / path.name
+        _urlretrieve_with_timeout(release.url, str(candidate))
+        if _sha256(candidate) != release.sha256:
+            raise RuntimeError(
+                f"SHA-256 mismatch for MACEField checkpoint {release.url}"
+            )
+        candidate.replace(path)
+    return path
+
+
+@overload
+def mace_field(
+    model: Union[str, Path] = "mh-1",
+    *,
+    return_raw_model: Literal[True],
+    **kwargs: Any,
+) -> torch.nn.Module: ...
+
+
+@overload
+def mace_field(
+    model: Union[str, Path] = "mh-1",
+    *,
+    return_raw_model: Literal[False] = False,
+    **kwargs: Any,
+) -> MACECalculator: ...
+
+
+def mace_field(
+    model: Union[str, Path] = "mh-1",
+    *,
+    device: str = "",
+    default_dtype: str = "float32",
+    head: Optional[str] = None,
+    return_raw_model: bool = False,
+    **kwargs: Any,
+) -> Union[MACECalculator, torch.nn.Module]:
+    """Load a MACEField ASE calculator or the full, unmodified PyTorch model.
+
+    The released models are "mh-1" (default head "pt_head") and "mh-0"
+    ("mp-dielectric"). A trusted local checkpoint path is also accepted.
+    Pass calculator options such as electric_field (V/Å) and compute_becs
+    as keywords. Omit electric_field to read the field from each structure.
+    Raw models retain all heads and their stored precision.
+    """
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    name = mace_field_names.get(model, model) if isinstance(model, str) else None
+    if name is not None and name in mace_field_models:
+        path = download_mace_field_checkpoint(name)
+        if head is None:
+            head = mace_field_models[name].head
+    else:
+        path = Path(model).expanduser()
+        if not path.is_file():
+            raise ValueError(
+                f"Unknown MACEField model {model!r}. Choose from "
+                f"{list(mace_field_models)} or provide a local checkpoint path."
+            )
+    raw = load_macefield_model(path, device)
+    if not is_macefield_model(raw):
+        raise ValueError(f"{path} is not a MACEField checkpoint")
+    heads = getattr(raw, "heads", ["Default"])
+    if head is not None and head not in heads:
+        raise ValueError(f"Unknown MACEField head {head!r}. Available heads: {heads}")
+    if return_raw_model:
+        return raw
+    return MACECalculator(
+        models=raw,
+        model_type="MACEField",
+        device=device,
+        default_dtype=default_dtype,
+        head=head,
+        **kwargs,
+    )
 
 
 def download_mace_mp_checkpoint(model: Optional[Union[str, Path]] = None) -> str:

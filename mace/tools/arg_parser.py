@@ -1218,7 +1218,7 @@ def build_default_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--foundation_model",
-        help="Path to the foundation model for transfer learning",
+        help="Foundation checkpoint path or model name (e.g. mace-field-mh-1 or mace-field-mh-0)",
         type=str,
         default=None,
     )

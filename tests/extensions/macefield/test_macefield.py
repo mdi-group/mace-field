@@ -182,24 +182,14 @@ def _make_macefield_calculator(
     default_dtype_str: str = "float32",
     head: Optional[str] = None,
 ) -> MACECalculator:
-    """Create a MACEField calculator with ASE state checking disabled.
-
-    Disabling check_state avoids NumPy dtype promotion issues with Atoms.info
-    in these tests; the calculator recomputes for every call.
-    """
-    calc = MACECalculator(
+    """Use the same ASE caching behavior as a normal calculation."""
+    return MACECalculator(
         model_paths=[str(model_path)],
         device=device,
         default_dtype=default_dtype_str,
         model_type="MACEField",
         head=head,
     )
-
-    def _no_check_state(atoms):
-        return []
-
-    calc.check_state = _no_check_state
-    return calc
 
 
 # -----------------------------------------------------------------------------
@@ -685,7 +675,53 @@ def test_calculator_respects_per_atoms_electric_field_override(
         assert pol.shape[-1] == 3
         assert np.all(np.isfinite(pol))
 
-    assert pols[0].shape == pols[1].shape
+    assert not np.array_equal(pols[0], pols[1])
+
+
+def test_calculator_field_cache_and_precedence(field_fitting_configs):
+    """Changing only the field must refresh results, even for mutable arrays."""
+    with default_dtype(torch.float64):
+        model = MACEField(**MODEL_CONFIG)
+    calc = MACECalculator(
+        models=model,
+        device="cpu",
+        default_dtype="float64",
+        compute_becs=False,
+        compute_polarizability=False,
+    )
+    atoms = field_fitting_configs[0].copy()
+    atoms.calc = calc
+    ref = atoms.info["REF_electric_field"]
+    positive = atoms.get_forces()
+    assert not calc.calculation_required(atoms, ["energy"])
+    ref[0] *= -1
+    negative = atoms.get_forces()
+    assert not np.array_equal(positive, negative)
+
+    atoms.info["electric_field"] = -ref
+    np.testing.assert_allclose(atoms.get_forces(), positive)
+    atoms.info["electric_field"][0] *= -1
+    np.testing.assert_allclose(atoms.get_forces(), negative)
+    atoms.info["electric_field"] = -ref
+    np.testing.assert_allclose(atoms.get_forces(), positive)
+
+    calc.electric_field = ref.copy()
+    np.testing.assert_allclose(atoms.get_forces(), negative)
+    calc.electric_field[0] *= -1
+    np.testing.assert_allclose(calc.get_forces(), positive)
+    calc.set(electric_field=ref.copy())
+    np.testing.assert_allclose(atoms.get_forces(), negative)
+    calc.electric_field = [0.0, 0.0, 0.0]
+    zero = atoms.get_forces()
+    assert not np.array_equal(positive, zero)
+    calc.electric_field = None
+    np.testing.assert_allclose(atoms.get_forces(), positive)
+    atoms.info.clear()
+    np.testing.assert_allclose(atoms.get_forces(), zero)
+    for invalid in ([1, 2], [0] * 6, [0, 0, np.nan]):
+        calc.electric_field = invalid
+        with pytest.raises(ValueError, match="finite 3-vector"):
+            atoms.get_forces()
 
 
 # -----------------------------------------------------------------------------
@@ -694,17 +730,28 @@ def test_calculator_respects_per_atoms_electric_field_override(
 
 
 @pytest.mark.filterwarnings("ignore::UserWarning")
-def test_macefield_train_with_foundation(tmp_path, field_fitting_configs):
+@pytest.mark.parametrize(
+    "foundation,expected_head",
+    [
+        ("small", None),
+        pytest.param("mace-field-mh-1", "pt_head", marks=pytest.mark.network),
+        pytest.param("mace-field-mh-0", "mp-dielectric", marks=pytest.mark.network),
+    ],
+)
+def test_macefield_train_with_foundation(
+    tmp_path, field_fitting_configs, foundation, expected_head
+):
     """MACEField run with foundation_model options enabled (shape-compatible)."""
     xyz = tmp_path / "train.xyz"
     ase.io.write(xyz, field_fitting_configs)
 
     args = _common_train_args(tmp_path, xyz)
-    args.foundation_model = "small"
+    args.foundation_model = foundation
     args.multiheads_finetuning = False
 
     mace_run(args)
 
+    assert args.foundation_head == expected_head
     model_path = _locate_trained_model(tmp_path, args.name, seed=args.seed)
     assert model_path.exists()
 

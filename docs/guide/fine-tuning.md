@@ -61,16 +61,18 @@ for details on the upstream MACE options.
 
 ## Continue from a MACEField checkpoint
 
-To continue training from a released MACEField checkpoint, pass its path to
-`--foundation_model` and select one of its available heads with
-`--foundation_head`. The example below uses the `mp-dielectric` head from
+Use `--foundation_model=mace-field-mh-1` (default head `pt_head`) or
+`--foundation_model=mace-field-mh-0` (default head `mp-dielectric`) to reuse
+the calculator's verified cache. Local paths also work. The bare names
+`mh-1` and `mh-0` select upstream MACE models in the CLI.
+The example below uses the `mp-dielectric` head from
 `MACEField-MH-0-omat-dielectric.model` (release 1.0.2). Set `--E0s` for the
 target data; the energy baseline is configured from that data.
 
 ```bash
 mace_run_train \
   --name=MACEField-MH-0-finetuned \
-  --foundation_model=/path/to/MACEField-MH-0-omat-dielectric.model \
+  --foundation_model=mace-field-mh-0 \
   --foundation_head=mp-dielectric \
   --foundation_model_elements=False \
   --foundation_model_readout=True \
